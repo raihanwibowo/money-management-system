@@ -16,6 +16,7 @@ from __future__ import annotations
 import calendar
 from datetime import date, datetime
 
+import pandas as pd
 import streamlit as st
 
 from crud import (
@@ -73,8 +74,8 @@ with st.sidebar:
     st.caption("Built with Streamlit · PostgreSQL · Plotly")
 
 # ─── Tabs ─────────────────────────────────────────────────────────────────────
-tab_dashboard, tab_add, tab_history, tab_budget = st.tabs(
-    ["📊 Dashboard", "➕ Add Transaction", "📋 Transaction History", "🎯 Budget Management"]
+tab_dashboard, tab_add, tab_history, tab_budget, tab_split = st.tabs(
+    ["📊 Dashboard", "➕ Add Transaction", "📋 Transaction History", "🎯 Budget Management", "✂️ Split Bill"]
 )
 
 
@@ -361,3 +362,257 @@ with tab_budget:
                 st.rerun()
     finally:
         session.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 5 — SPLIT BILL
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_split:
+    st.header("✂️ Split Bill Calculator")
+
+    split_mode = st.radio(
+        "Split Mode",
+        ["Equal Split", "Itemized Split"],
+        horizontal=True,
+        key="split_mode",
+    )
+
+    st.markdown("---")
+    st.subheader("Participants")
+
+    num_people = int(
+        st.number_input(
+            "Number of people", min_value=2, max_value=20, value=2, step=1, key="split_num_people"
+        )
+    )
+
+    name_cols = st.columns(min(num_people, 4))
+    participant_names: list[str] = []
+    for _i in range(num_people):
+        _default = f"Person {_i + 1}"
+        _entered = name_cols[_i % 4].text_input(
+            f"Person {_i + 1}", value=_default, key=f"split_person_{_i}"
+        )
+        participant_names.append(_entered.strip() or _default)
+
+    st.markdown("---")
+
+    # ── Equal Split ───────────────────────────────────────────────────────
+    if split_mode == "Equal Split":
+        st.subheader("Bill Details")
+        bc1, bc2, bc3 = st.columns(3)
+        with bc1:
+            eq_bill = st.number_input(
+                "Total Bill (Rp)", min_value=0.0, step=1000.0, format="%.0f",
+                value=0.0, key="eq_bill",
+            )
+        with bc2:
+            eq_tip_pct = st.number_input(
+                "Tip (%)", min_value=0.0, max_value=100.0, step=0.5,
+                value=0.0, key="eq_tip",
+            )
+        with bc3:
+            eq_discount = st.number_input(
+                "Discount (Rp)", min_value=0.0, step=1000.0, format="%.0f",
+                value=0.0, key="eq_disc",
+            )
+
+        eq_tip_amount = eq_bill * eq_tip_pct / 100.0
+        eq_grand = max(eq_bill + eq_tip_amount - eq_discount, 0.0)
+        eq_per_person = eq_grand / num_people if num_people > 0 else 0.0
+
+        st.markdown("---")
+        st.subheader("Result")
+        rm1, rm2, rm3 = st.columns(3)
+        rm1.metric("Grand Total", f"Rp {eq_grand:,.0f}")
+        rm2.metric("Tip Added", f"Rp {eq_tip_amount:,.0f}")
+        rm3.metric("Each Person Pays", f"Rp {eq_per_person:,.0f}")
+
+        split_df = pd.DataFrame(
+            {
+                "Participant": participant_names,
+                "Amount to Pay": [f"Rp {eq_per_person:,.0f}"] * num_people,
+            }
+        )
+        st.dataframe(split_df, use_container_width=True, hide_index=True)
+
+        if eq_per_person > 0:
+            st.markdown("---")
+            st.subheader("Log Your Share as an Expense")
+            session = get_session()
+            try:
+                expense_cats_eq = get_categories_by_type(session, "Expense")
+            finally:
+                session.close()
+
+            if not expense_cats_eq:
+                st.warning("No Expense categories found. Add one in the Add Transaction tab first.")
+            else:
+                eq_cat_opts = {f"{c.name}  ({c.type})": c.id for c in expense_cats_eq}
+                with st.form("eq_log_form", clear_on_submit=True):
+                    lc1, lc2, lc3 = st.columns(3)
+                    with lc1:
+                        eq_log_date = st.date_input("Date", value=date.today())
+                    with lc2:
+                        eq_log_cat = st.selectbox("Category", options=list(eq_cat_opts.keys()))
+                    with lc3:
+                        eq_log_desc = st.text_input(
+                            "Description", value="Split bill", placeholder="e.g. Dinner split"
+                        )
+                    st.info(f"Amount to log: **Rp {eq_per_person:,.0f}**")
+                    eq_log_btn = st.form_submit_button("💾 Save to Transactions", use_container_width=True)
+
+                if eq_log_btn:
+                    session = get_session()
+                    try:
+                        create_transaction(
+                            session,
+                            date=eq_log_date,
+                            amount=eq_per_person,
+                            category_id=eq_cat_opts[eq_log_cat],
+                            description=eq_log_desc.strip() or "Split bill",
+                        )
+                        st.toast(f"Saved Rp {eq_per_person:,.0f} split bill expense!", icon="✅")
+                        st.rerun()
+                    finally:
+                        session.close()
+
+    # ── Itemized Split ────────────────────────────────────────────────────
+    else:
+        if "split_items" not in st.session_state:
+            st.session_state["split_items"] = []
+
+        st.subheader("Add Items")
+        with st.form("split_item_form", clear_on_submit=True):
+            fc1, fc2, fc3 = st.columns([3, 2, 3])
+            with fc1:
+                new_item_name = st.text_input("Item Name", placeholder="e.g. Sushi, Pizza…")
+            with fc2:
+                new_item_price = st.number_input(
+                    "Price (Rp)", min_value=0.0, step=1000.0, format="%.0f", value=0.0
+                )
+            with fc3:
+                new_item_assignees = st.multiselect(
+                    "Split Between", options=participant_names, default=participant_names
+                )
+            add_item_btn = st.form_submit_button("➕ Add Item", use_container_width=True)
+
+        if add_item_btn:
+            if not new_item_name.strip():
+                st.warning("Please enter an item name.")
+            elif new_item_price <= 0:
+                st.warning("Please enter a price greater than Rp 0.")
+            elif not new_item_assignees:
+                st.warning("Please assign the item to at least one person.")
+            else:
+                st.session_state["split_items"].append(
+                    {
+                        "item": new_item_name.strip(),
+                        "price": new_item_price,
+                        "assignees": list(new_item_assignees),
+                    }
+                )
+                st.rerun()
+
+        if st.session_state["split_items"]:
+            items_display = [
+                {
+                    "Item": row["item"],
+                    "Price (Rp)": f"Rp {row['price']:,.0f}",
+                    "Split Between": ", ".join(row["assignees"]),
+                    "Per Person (Rp)": f"Rp {row['price'] / len(row['assignees']):,.0f}",
+                }
+                for row in st.session_state["split_items"]
+            ]
+            st.dataframe(pd.DataFrame(items_display), use_container_width=True, hide_index=True)
+
+            if st.button("🗑️ Clear All Items", key="clear_split_items"):
+                st.session_state["split_items"] = []
+                st.rerun()
+
+            st.markdown("---")
+            tc1, tc2 = st.columns(2)
+            with tc1:
+                item_tip_pct = st.number_input(
+                    "Tip (%)", min_value=0.0, max_value=100.0, step=0.5, value=0.0, key="item_tip"
+                )
+            with tc2:
+                item_discount = st.number_input(
+                    "Discount (Rp)", min_value=0.0, step=1000.0, format="%.0f", value=0.0, key="item_disc"
+                )
+
+            # Per-person calculation
+            person_totals: dict[str, float] = {name: 0.0 for name in participant_names}
+            for row in st.session_state["split_items"]:
+                if row["assignees"]:
+                    per_share = row["price"] / len(row["assignees"])
+                    for assignee in row["assignees"]:
+                        if assignee in person_totals:
+                            person_totals[assignee] += per_share
+
+            item_subtotal = sum(person_totals.values())
+            if item_subtotal > 0:
+                tip_total = item_subtotal * item_tip_pct / 100.0
+                disc_capped = min(item_discount, item_subtotal)
+                factor = (item_subtotal + tip_total - disc_capped) / item_subtotal
+                person_totals = {name: amt * factor for name, amt in person_totals.items()}
+
+            item_grand = sum(person_totals.values())
+
+            st.subheader("Result")
+            result_cols = st.columns(min(num_people, 4))
+            for _idx, (_name, _amt) in enumerate(person_totals.items()):
+                result_cols[_idx % 4].metric(_name, f"Rp {_amt:,.0f}")
+
+            st.markdown(f"**Grand Total: Rp {item_grand:,.0f}**")
+
+            # ── Log share as expense ──────────────────────────────────────
+            st.markdown("---")
+            st.subheader("Log Your Share as an Expense")
+
+            item_log_person = st.selectbox(
+                "Select your name", options=participant_names, key="item_log_person"
+            )
+            item_log_amount = person_totals.get(item_log_person, 0.0)
+
+            session = get_session()
+            try:
+                expense_cats_item = get_categories_by_type(session, "Expense")
+            finally:
+                session.close()
+
+            if not expense_cats_item:
+                st.warning("No Expense categories found. Add one in the Add Transaction tab first.")
+            elif item_log_amount > 0:
+                item_cat_opts = {f"{c.name}  ({c.type})": c.id for c in expense_cats_item}
+                with st.form("item_log_form", clear_on_submit=True):
+                    il1, il2, il3 = st.columns(3)
+                    with il1:
+                        item_log_date = st.date_input("Date", value=date.today())
+                    with il2:
+                        item_log_cat = st.selectbox("Category", options=list(item_cat_opts.keys()))
+                    with il3:
+                        item_log_desc = st.text_input(
+                            "Description", value="Split bill", placeholder="e.g. Dinner split"
+                        )
+                    st.info(f"**{item_log_person}**'s share: **Rp {item_log_amount:,.0f}**")
+                    item_log_btn = st.form_submit_button("💾 Save to Transactions", use_container_width=True)
+
+                if item_log_btn:
+                    session = get_session()
+                    try:
+                        create_transaction(
+                            session,
+                            date=item_log_date,
+                            amount=item_log_amount,
+                            category_id=item_cat_opts[item_log_cat],
+                            description=item_log_desc.strip() or "Split bill",
+                        )
+                        st.toast(
+                            f"Saved {item_log_person}'s share: Rp {item_log_amount:,.0f}!", icon="✅"
+                        )
+                        st.rerun()
+                    finally:
+                        session.close()
+        else:
+            st.info("Add items above to calculate the split.")
