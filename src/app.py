@@ -22,6 +22,7 @@ import streamlit as st
 from crud import (
     create_category,
     create_transaction,
+    create_user,
     delete_transaction,
     get_all_categories,
     get_budgets_with_actuals,
@@ -30,7 +31,9 @@ from crud import (
     get_spending_by_category,
     get_transactions,
     get_trend_data,
+    get_user_by_username,
     upsert_budget,
+    verify_password,
 )
 from dashboard import (
     render_budget_progress,
@@ -54,11 +57,71 @@ st.set_page_config(
 # Ensure schema exists and default categories are seeded (cached — runs once).
 get_engine()
 
+# ─── Auth Gate ───────────────────────────────────────────────────────────────
+if "user_id" not in st.session_state:
+    st.session_state["user_id"] = None
+    st.session_state["username"] = None
+
+if st.session_state["user_id"] is None:
+    st.title("💰 Money Manager")
+    st.markdown("### Welcome! Please log in or create an account.")
+
+    auth_login_tab, auth_reg_tab = st.tabs(["🔑 Login", "📝 Register"])
+
+    with auth_login_tab:
+        with st.form("login_form"):
+            login_username = st.text_input("Username")
+            login_password = st.text_input("Password", type="password")
+            login_btn = st.form_submit_button("Login", use_container_width=True)
+        if login_btn:
+            if not login_username.strip() or not login_password:
+                st.error("Please enter your username and password.")
+            else:
+                _session = get_session()
+                try:
+                    _user = get_user_by_username(_session, login_username.strip())
+                    if _user and verify_password(login_password, _user.password_hash):
+                        st.session_state["user_id"] = _user.id
+                        st.session_state["username"] = _user.username
+                        st.rerun()
+                    else:
+                        st.error("Invalid username or password.")
+                finally:
+                    _session.close()
+
+    with auth_reg_tab:
+        with st.form("register_form"):
+            reg_username = st.text_input("Username")
+            reg_password = st.text_input("Password", type="password")
+            reg_password2 = st.text_input("Confirm Password", type="password")
+            reg_btn = st.form_submit_button("Create Account", use_container_width=True)
+        if reg_btn:
+            if not reg_username.strip():
+                st.error("Please enter a username.")
+            elif len(reg_password) < 8:
+                st.error("Password must be at least 8 characters.")
+            elif reg_password != reg_password2:
+                st.error("Passwords do not match.")
+            else:
+                _session = get_session()
+                try:
+                    if get_user_by_username(_session, reg_username.strip()):
+                        st.error("Username already taken — please choose another.")
+                    else:
+                        create_user(_session, reg_username.strip(), reg_password)
+                        st.success("Account created! You can now log in.")
+                finally:
+                    _session.close()
+
+    st.stop()
+
+_current_user_id: int = st.session_state["user_id"]
+
 # ─── Sidebar ─────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.title("💰 Money Manager")
     st.markdown("---")
-
+    st.markdown(f"👤 **{st.session_state['username']}**")
     now = datetime.now()
     selected_month: int = st.selectbox(
         "Month",
@@ -71,6 +134,10 @@ with st.sidebar:
     )
 
     st.markdown("---")
+    if st.button("Logout", use_container_width=True):
+        st.session_state["user_id"] = None
+        st.session_state["username"] = None
+        st.rerun()
     st.caption("Built with Streamlit · PostgreSQL · Plotly")
 
 # ─── Tabs ─────────────────────────────────────────────────────────────────────
@@ -88,7 +155,7 @@ with tab_dashboard:
 
     session = get_session()
     try:
-        summary = get_monthly_summary(session, year=selected_year, month=selected_month)
+        summary = get_monthly_summary(session, year=selected_year, month=selected_month, user_id=_current_user_id)
         render_kpi_cards(summary)
 
         st.markdown("---")
@@ -96,7 +163,7 @@ with tab_dashboard:
 
         st.markdown("---")
         col_left, col_right = st.columns(2)
-        category_df = get_spending_by_category(session, year=selected_year, month=selected_month)
+        category_df = get_spending_by_category(session, year=selected_year, month=selected_month, user_id=_current_user_id)
 
         with col_left:
             render_spending_donut(
@@ -108,7 +175,7 @@ with tab_dashboard:
             render_income_donut(category_df, key=f"income_donut_{selected_month}_{selected_year}")
 
         st.markdown("---")
-        trend_df = get_trend_data(session)
+        trend_df = get_trend_data(session, user_id=_current_user_id)
         render_trend_chart(trend_df, key=f"trend_chart_{selected_month}_{selected_year}")
 
         st.markdown("---")
@@ -117,6 +184,7 @@ with tab_dashboard:
             session,
             start_date=date(selected_year, selected_month, 1),
             end_date=date(selected_year, selected_month, last_day),
+            user_id=_current_user_id,
         )
         render_daily_bar_chart(transactions_df, key=f"daily_bar_{selected_month}_{selected_year}")
     finally:
@@ -170,6 +238,7 @@ with tab_add:
                 amount=tx_amount,
                 category_id=category_id,
                 description=tx_description.strip() if tx_description else None,
+                user_id=_current_user_id,
             )
             st.toast(f"Saved Rp {tx_amount:,.0f} in {tx_category_label} on {tx_date}.", icon="✅")
             st.rerun()
@@ -245,6 +314,7 @@ with tab_history:
             start_date=filter_start,
             end_date=filter_end,
             category_id=category_id_filter,
+            user_id=_current_user_id,
         )
 
         if df.empty:
@@ -309,7 +379,7 @@ with tab_budget:
     try:
         # ── Progress bars for existing budgets ────────────────────────────
         budget_df = get_budgets_with_actuals(
-            session, month=selected_month, year=selected_year
+            session, month=selected_month, year=selected_year, user_id=_current_user_id
         )
         render_budget_progress(budget_df)
 
@@ -354,6 +424,7 @@ with tab_budget:
                     month=selected_month,
                     year=selected_year,
                     limit_amount=budget_limit,
+                    user_id=_current_user_id,
                 )
                 st.success(
                     f"Budget for **{budget_cat_label}** set to **Rp {budget_limit:,.0f}** "
@@ -471,6 +542,7 @@ with tab_split:
                             amount=eq_per_person,
                             category_id=eq_cat_opts[eq_log_cat],
                             description=eq_log_desc.strip() or "Split bill",
+                            user_id=_current_user_id,
                         )
                         st.toast(f"Saved Rp {eq_per_person:,.0f} split bill expense!", icon="✅")
                         st.rerun()
@@ -607,6 +679,7 @@ with tab_split:
                             amount=item_log_amount,
                             category_id=item_cat_opts[item_log_cat],
                             description=item_log_desc.strip() or "Split bill",
+                            user_id=_current_user_id,
                         )
                         st.toast(
                             f"Saved {item_log_person}'s share: Rp {item_log_amount:,.0f}!", icon="✅"

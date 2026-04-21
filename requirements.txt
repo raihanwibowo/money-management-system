@@ -3,3 +3,4 @@ sqlalchemy==2.0.28
 psycopg2-binary==2.9.9
 plotly==5.20.0
 pandas==2.2.1
+bcrypt==4.1.3
